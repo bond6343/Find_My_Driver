@@ -188,10 +188,17 @@
 
 <script>
 // ---- ONE-TIME SETUP: replace this whole object with your real firebaseConfig ----
-// ---- Private access key: only YOU should know this value.
-// Bookmark your own link as: yoursite.com/?key=THIS_VALUE
+// ---- Private access key: only YOU should know the key itself.
+// Only its SHA-256 fingerprint lives here, so viewing this page's source doesn't reveal it.
+// Bookmark your own link as: yoursite.com/?key=YOUR_KEY
 // The plain link (no ?key=...) you give customers will never show the driver option.
-const DRIVER_ACCESS_KEY = "bruce5394";
+// To change the key, replace this with the output of:  printf '%s' 'NEW_KEY' | sha256sum
+const DRIVER_ACCESS_KEY_SHA256 = "4e9cca43be4d1e6c6cef665225154df2466a1c0afdce1865f418288c12b7eccc";
+
+async function sha256Hex(text){
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
+}
 
 const FIREBASE_CONFIG = {
   apiKey: "AIzaSyCdCeO49ktB7zPqzUaRHtxMky4_nGumSAc",
@@ -263,7 +270,7 @@ async function testConfig(){
   }
 }
 
-window.addEventListener('DOMContentLoaded', () => {
+window.addEventListener('DOMContentLoaded', async () => {
   const savedVehicle = localStorage.getItem('savedVehicleDescription');
   if(savedVehicle){
     const vInput = document.getElementById('vehicle-input');
@@ -277,7 +284,9 @@ window.addEventListener('DOMContentLoaded', () => {
   db = firebase.database();
 
   const urlKey = new URLSearchParams(window.location.search).get('key');
-  if(urlKey && DRIVER_ACCESS_KEY !== 'REPLACE_ME_WITH_YOUR_OWN_SECRET' && urlKey === DRIVER_ACCESS_KEY){
+  let isDriver = false;
+  try{ isDriver = !!urlKey && (await sha256Hex(urlKey)) === DRIVER_ACCESS_KEY_SHA256; }catch(e){}
+  if(isDriver){
     document.getElementById('driver-mode-btn').classList.remove('hidden');
     document.getElementById('customer-mode-btn').classList.add('hidden');
     document.getElementById('home-role-desc').textContent = 'Start sharing your location with your customer.';
