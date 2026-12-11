@@ -107,7 +107,7 @@
     <div id="screen-home" class="hidden">
       <p class="role-desc" id="home-role-desc">Waiting for your driver?</p>
       <button class="big-btn btn-amber hidden" id="driver-mode-btn" onclick="showScreen('driver-setup')">I'm the Driver</button>
-      <button class="big-btn" id="customer-mode-btn" style="background:var(--green);color:#0c1f16;" onclick="showScreen('customer-setup')">Click to Begin Sharing Location with Driver</button>
+      <button class="big-btn" id="customer-mode-btn" style="background:var(--green);color:#0c1f16;" onclick="requestRiderLocation()">Click to Begin Sharing Location with Driver</button>
     </div>
 
     <!-- DRIVER SETUP -->
@@ -149,6 +149,23 @@
       <p class="hint">Keep this page open while you're waiting for your riders.</p>
     </div>
 
+    <!-- RIDER LOCATION CHECK -->
+    <div id="screen-location-check" class="hidden">
+      <div class="status-line waiting"><span class="dot"></span><span>Checking your location… tap <b>Allow</b> if your phone asks.</span></div>
+    </div>
+
+    <!-- RIDER LOCATION REQUIRED -->
+    <div id="screen-location-required" class="hidden">
+      <div class="error-box">
+        <b>Location access is required.</b><br>
+        This app only works if you allow it to use your location, so your driver can find you.
+        If you don't allow location access, you can't use this app.
+      </div>
+      <div id="location-help" class="error-box" style="text-align:left;"></div>
+      <button class="big-btn btn-amber" onclick="requestRiderLocation()">Try Again</button>
+      <button class="back-link" onclick="showScreen('home')">Back</button>
+    </div>
+
     <!-- CUSTOMER SETUP -->
     <div id="screen-customer-setup" class="hidden">
       <p class="role-desc">Enter the 4-digit code your driver sent you. If others in your group also join with this code, you'll all see each other.</p>
@@ -179,7 +196,6 @@
       <div class="status-line waiting" id="customer-share-status">
         <span class="dot"></span><span>Requesting your location…</span>
       </div>
-      <div id="location-help" class="error-box hidden" style="text-align:left;"></div>
       <button class="back-link" onclick="stopWatching(); showScreen('home')">Start Over</button>
     </div>
 
@@ -677,10 +693,10 @@ async function findDriver(){
     navigator.geolocation.clearWatch(customerWatchId); customerWatchId = null;
     if(currentCode && myRiderId && db){ db.ref('trips/' + currentCode + '/riders/' + myRiderId).remove().catch(() => {}); }
   }
-  document.getElementById('location-help').classList.add('hidden');
   myRiderName = document.getElementById('rider-name-input').value.trim() || 'Rider';
   myRiderId = 'r_' + Math.random().toString(36).slice(2, 10);
-  myLocationStatus = 'waiting';
+  myLocationStatus = riderFix ? 'ok' : 'waiting';
+  if(riderFix) customerSelfPos = riderFix;
 
   // Request location permission immediately, before any await, so the
   // permission popup fires while this still counts as a direct response
@@ -696,6 +712,13 @@ async function findDriver(){
       stopWatching();
       errBox.textContent = "Code not found. Ask your driver to double-check it and make sure they've started sharing.";
       errBox.classList.remove('hidden');
+      return;
+    }
+    // No location, no map: send them back to the location-required warning instead.
+    if(myLocationStatus === 'denied' || myLocationStatus === 'unavailable'){
+      const status = myLocationStatus;
+      stopWatching();
+      showLocationRequired(status);
       return;
     }
     // Tell the driver this rider has joined, even before (or without) a location fix,
@@ -780,7 +803,7 @@ function startSharingCustomerLocation(){
     if(lastCustomerUpdateTs && now - lastCustomerUpdateTs < 5000) return;
     lastCustomerUpdateTs = now;
     myLocationStatus = 'ok';
-    document.getElementById('location-help').classList.add('hidden');
+    riderFix = customerSelfPos;
     const payload = { name: myRiderName, lat: pos.coords.latitude, lng: pos.coords.longitude, updated: now, status: 'ok' };
     try{
       await db.ref('trips/' + currentCode + '/riders/' + myRiderId).update(payload);
@@ -793,12 +816,19 @@ function startSharingCustomerLocation(){
     // err.code: 1 = permission denied, 2 = position unavailable, 3 = timeout
     if(err && err.code === 3 && myLocationStatus === 'ok') return; // brief GPS hiccup after a good fix
     const status = err && err.code === 1 ? 'denied' : err && err.code === 3 ? 'timeout' : 'unavailable';
+    const hadFix = myLocationStatus === 'ok';
     myLocationStatus = status;
+    // Location turned off mid-trip: take the map away and show the warning.
+    if(status === 'denied' && !document.getElementById('screen-customer-active').classList.contains('hidden')){
+      stopWatching();
+      showLocationRequired(status);
+      return;
+    }
+    if(hadFix && status === 'unavailable') return; // brief GPS loss after a good fix; keep the map
     statusEl.querySelector('span:last-child').textContent =
       status === 'denied' ? 'Your location is blocked — your driver can’t see you yet'
       : status === 'timeout' ? 'Still trying to find your location…'
       : 'Your phone couldn’t find your location';
-    if(status !== 'timeout') showLocationHelp(status);
     if(currentCode && myRiderId && db){
       db.ref('trips/' + currentCode + '/riders/' + myRiderId).update({ status, name: myRiderName, device: describeDevice() }).catch(() => {});
     }
@@ -806,6 +836,29 @@ function startSharingCustomerLocation(){
 }
 
 let myLocationStatus = 'waiting';
+let riderFix = null; // first location fix, required before the rider can enter a code
+
+// Riders must allow location before they can enter a code or see the map.
+function requestRiderLocation(){
+  if(!navigator.geolocation){ showLocationRequired('unsupported'); return; }
+  showScreen('location-check');
+  // Called straight from the button tap so the phone shows its permission popup.
+  navigator.geolocation.getCurrentPosition((pos) => {
+    riderFix = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+    myLocationStatus = 'ok';
+    document.getElementById('customer-error').classList.add('hidden');
+    showScreen('customer-setup');
+  }, (err) => {
+    riderFix = null;
+    showLocationRequired(err && err.code === 1 ? 'denied' : err && err.code === 3 ? 'timeout' : 'unavailable');
+  }, { enableHighAccuracy:true, maximumAge:60000, timeout:20000 });
+}
+
+function showLocationRequired(status){
+  riderFix = null;
+  showLocationHelp(status);
+  showScreen('location-required');
+}
 
 function describeDevice(){
   const ua = navigator.userAgent || '';
@@ -826,17 +879,19 @@ function showLocationHelp(status){
   const device = describeDevice();
   let steps;
   if(device.includes('in-app')){
-    steps = 'This link opened inside another app, which can block location. Tap the menu (⋯ or ⋮) and choose <b>Open in Safari</b> or <b>Open in Browser</b>, then enter the code again.';
+    steps = 'This link opened inside another app, which can block location. Tap the menu (⋯ or ⋮) and choose <b>Open in Safari</b> or <b>Open in Browser</b>, then open the link again.';
   } else if(device === 'iPhone Safari'){
-    steps = '<b>To let your driver see you:</b><br>1. Open <b>Settings → Privacy &amp; Security → Location Services</b> and make sure it is <b>On</b>.<br>2. In that same list, tap <b>Safari Websites</b> and choose <b>While Using the App</b> (or <b>Ask</b>).<br>3. Come back here, tap <b>Start Over</b>, enter the code again, and tap <b>Allow</b> when asked.';
+    steps = '<b>To let your driver see you:</b><br>1. Open <b>Settings → Privacy &amp; Security → Location Services</b> and make sure it is <b>On</b>.<br>2. In that same list, tap <b>Safari Websites</b> and choose <b>While Using the App</b> (or <b>Ask</b>).<br>3. Come back here, tap <b>Try Again</b>, and tap <b>Allow</b> when asked. If no popup appears, reload this page and try again.';
   } else if(device === 'iPhone Chrome' || device === 'iPhone Firefox'){
     const app = device.replace('iPhone ', '');
-    steps = `<b>To let your driver see you:</b><br>1. Open <b>Settings → Privacy &amp; Security → Location Services</b> and make sure it is <b>On</b>.<br>2. In that same list, tap <b>${app}</b> and choose <b>While Using the App</b>.<br>3. Come back here, tap <b>Start Over</b>, enter the code again, and tap <b>Allow</b> when asked.`;
+    steps = `<b>To let your driver see you:</b><br>1. Open <b>Settings → Privacy &amp; Security → Location Services</b> and make sure it is <b>On</b>.<br>2. In that same list, tap <b>${app}</b> and choose <b>While Using the App</b>.<br>3. Come back here, tap <b>Try Again</b>, and tap <b>Allow</b> when asked. If no popup appears, reload this page and try again.`;
   } else {
-    steps = '<b>To let your driver see you:</b> turn on Location in your phone’s settings, allow location for this browser, then tap <b>Start Over</b> and enter the code again.';
+    steps = '<b>To let your driver see you:</b> turn on Location in your phone’s settings, allow location for this browser, then tap <b>Try Again</b>. If no popup appears, reload this page and try again.';
   }
-  box.innerHTML = (status === 'denied' ? 'Location is blocked on this phone. ' : 'Your phone couldn’t get a location fix. ') + steps;
-  box.classList.remove('hidden');
+  box.innerHTML = (status === 'denied' ? 'Location is blocked on this phone. '
+    : status === 'unsupported' ? 'This browser can’t share location. Open the link in Safari or Chrome. '
+    : status === 'timeout' ? 'Your phone took too long to find your location. Make sure Location is on, then tap Try Again. '
+    : 'Your phone couldn’t get a location fix. ') + steps;
 }
 
 function stopWatching(){
