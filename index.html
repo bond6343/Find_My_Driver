@@ -179,6 +179,7 @@
       <div class="status-line waiting" id="customer-share-status">
         <span class="dot"></span><span>Requesting your location…</span>
       </div>
+      <div id="location-help" class="error-box hidden" style="text-align:left;"></div>
       <button class="back-link" onclick="stopWatching(); showScreen('home')">Start Over</button>
     </div>
 
@@ -575,13 +576,25 @@ async function startSharing(resumeCode){
 
     const riderIds = Object.keys(driverRiders);
     const statusEl = document.getElementById('driver-customer-status');
+    const sharing = riderIds.filter(id => typeof (driverRiders[id] || {}).lat === 'number');
+    const notSharing = riderIds.filter(id => !sharing.includes(id));
+    const problemText = notSharing.map(id => {
+      const r = driverRiders[id] || {};
+      const why = r.status === 'denied' ? 'location blocked'
+        : r.status === 'unavailable' ? 'phone can’t find location'
+        : r.status === 'timeout' ? 'still searching for GPS'
+        : 'waiting for location permission';
+      return `${r.name || 'Rider'}${r.device ? ' (' + r.device + ')' : ''}: ${why}`;
+    }).join(' • ');
     if(riderIds.length === 0){
       statusEl.classList.add('waiting');
       statusEl.querySelector('span:last-child').textContent = 'Waiting for riders to join and share their location…';
     } else {
-      statusEl.classList.remove('waiting');
+      if(sharing.length > 0) statusEl.classList.remove('waiting'); else statusEl.classList.add('waiting');
+      const sharingText = sharing.length === 0 ? '' :
+        sharing.length === 1 ? '1 rider is sharing their location' : `${sharing.length} riders are sharing their location`;
       statusEl.querySelector('span:last-child').textContent =
-        riderIds.length === 1 ? '1 rider is sharing their location' : `${riderIds.length} riders are sharing their location`;
+        [sharingText, notSharing.length ? 'Joined, not sharing — ' + problemText : ''].filter(Boolean).join('. ');
     }
 
     const mostRecent = Math.max(0, ...riderIds.map(id => driverRiders[id].updated || 0));
@@ -657,8 +670,17 @@ async function findDriver(){
     errBox.classList.remove('hidden');
     return;
   }
+  if(autoSubmitTimer){ clearTimeout(autoSubmitTimer); autoSubmitTimer = null; }
+  // If the auto-submit and a button tap both fire, drop the first attempt instead of
+  // leaving a second location watch running under an orphaned rider id.
+  if(customerWatchId !== null){
+    navigator.geolocation.clearWatch(customerWatchId); customerWatchId = null;
+    if(currentCode && myRiderId && db){ db.ref('trips/' + currentCode + '/riders/' + myRiderId).remove().catch(() => {}); }
+  }
+  document.getElementById('location-help').classList.add('hidden');
   myRiderName = document.getElementById('rider-name-input').value.trim() || 'Rider';
   myRiderId = 'r_' + Math.random().toString(36).slice(2, 10);
+  myLocationStatus = 'waiting';
 
   // Request location permission immediately, before any await, so the
   // permission popup fires while this still counts as a direct response
@@ -675,6 +697,13 @@ async function findDriver(){
       errBox.textContent = "Code not found. Ask your driver to double-check it and make sure they've started sharing.";
       errBox.classList.remove('hidden');
       return;
+    }
+    // Tell the driver this rider has joined, even before (or without) a location fix,
+    // so a blocked location shows up on the driver's screen instead of silence.
+    if(myRiderId){
+      const presence = { name: myRiderName, joined: Date.now(), device: describeDevice() };
+      if(myLocationStatus !== 'ok') presence.status = myLocationStatus;
+      db.ref('trips/' + code + '/riders/' + myRiderId).update(presence).catch(() => {});
     }
     document.getElementById('trip-ended-banner').classList.add('hidden');
     showScreen('customer-active');
@@ -750,17 +779,64 @@ function startSharingCustomerLocation(){
     const now = Date.now();
     if(lastCustomerUpdateTs && now - lastCustomerUpdateTs < 5000) return;
     lastCustomerUpdateTs = now;
-    const payload = { name: myRiderName, lat: pos.coords.latitude, lng: pos.coords.longitude, updated: now };
+    myLocationStatus = 'ok';
+    document.getElementById('location-help').classList.add('hidden');
+    const payload = { name: myRiderName, lat: pos.coords.latitude, lng: pos.coords.longitude, updated: now, status: 'ok' };
     try{
-      await db.ref('trips/' + currentCode + '/riders/' + myRiderId).set(payload);
+      await db.ref('trips/' + currentCode + '/riders/' + myRiderId).update(payload);
       statusEl.classList.remove('waiting');
       statusEl.querySelector('span:last-child').textContent = 'Sharing your location with your driver';
     }catch(e){
       statusEl.querySelector('span:last-child').textContent = 'Trouble sharing: ' + e.message;
     }
-  }, () => {
-    statusEl.querySelector('span:last-child').textContent = 'Location permission needed to share back';
+  }, (err) => {
+    // err.code: 1 = permission denied, 2 = position unavailable, 3 = timeout
+    if(err && err.code === 3 && myLocationStatus === 'ok') return; // brief GPS hiccup after a good fix
+    const status = err && err.code === 1 ? 'denied' : err && err.code === 3 ? 'timeout' : 'unavailable';
+    myLocationStatus = status;
+    statusEl.querySelector('span:last-child').textContent =
+      status === 'denied' ? 'Your location is blocked — your driver can’t see you yet'
+      : status === 'timeout' ? 'Still trying to find your location…'
+      : 'Your phone couldn’t find your location';
+    if(status !== 'timeout') showLocationHelp(status);
+    if(currentCode && myRiderId && db){
+      db.ref('trips/' + currentCode + '/riders/' + myRiderId).update({ status, name: myRiderName, device: describeDevice() }).catch(() => {});
+    }
   }, { enableHighAccuracy:true, maximumAge:5000, timeout:15000 });
+}
+
+let myLocationStatus = 'waiting';
+
+function describeDevice(){
+  const ua = navigator.userAgent || '';
+  const isIOS = /iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1);
+  const inApp = /FBAN|FBAV|Instagram|Messenger|WhatsApp|Snapchat|Line\/|LinkedInApp|GSA\//.test(ua);
+  if(isIOS){
+    if(inApp) return 'iPhone (in-app browser)';
+    if(/CriOS/.test(ua)) return 'iPhone Chrome';
+    if(/FxiOS/.test(ua)) return 'iPhone Firefox';
+    return 'iPhone Safari';
+  }
+  if(/Android/.test(ua)) return inApp ? 'Android (in-app browser)' : 'Android';
+  return 'Other';
+}
+
+function showLocationHelp(status){
+  const box = document.getElementById('location-help');
+  const device = describeDevice();
+  let steps;
+  if(device.includes('in-app')){
+    steps = 'This link opened inside another app, which can block location. Tap the menu (⋯ or ⋮) and choose <b>Open in Safari</b> or <b>Open in Browser</b>, then enter the code again.';
+  } else if(device === 'iPhone Safari'){
+    steps = '<b>To let your driver see you:</b><br>1. Open <b>Settings → Privacy &amp; Security → Location Services</b> and make sure it is <b>On</b>.<br>2. In that same list, tap <b>Safari Websites</b> and choose <b>While Using the App</b> (or <b>Ask</b>).<br>3. Come back here, tap <b>Start Over</b>, enter the code again, and tap <b>Allow</b> when asked.';
+  } else if(device === 'iPhone Chrome' || device === 'iPhone Firefox'){
+    const app = device.replace('iPhone ', '');
+    steps = `<b>To let your driver see you:</b><br>1. Open <b>Settings → Privacy &amp; Security → Location Services</b> and make sure it is <b>On</b>.<br>2. In that same list, tap <b>${app}</b> and choose <b>While Using the App</b>.<br>3. Come back here, tap <b>Start Over</b>, enter the code again, and tap <b>Allow</b> when asked.`;
+  } else {
+    steps = '<b>To let your driver see you:</b> turn on Location in your phone’s settings, allow location for this browser, then tap <b>Start Over</b> and enter the code again.';
+  }
+  box.innerHTML = (status === 'denied' ? 'Location is blocked on this phone. ' : 'Your phone couldn’t get a location fix. ') + steps;
+  box.classList.remove('hidden');
 }
 
 function stopWatching(){
